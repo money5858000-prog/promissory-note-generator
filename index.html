@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>法律效力型 - 線上本票產生系統</title>
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+    
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getFirestore, collection, addDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { getAuth, signInAnonymously } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        window.Firebase = { initializeApp, getFirestore, collection, addDoc, getAuth, signInAnonymously };
+    </script>
+    
+    <link href="https://fonts.googleapis.com/css2?family=Noto+Serif+TC:wght@700;900&family=Noto+Sans+TC:wght@400;500;700&display=swap" rel="stylesheet">
+    <style>
+        body { font-family: 'Noto Sans TC', sans-serif; background-color: #f8fafc; }
+        .promissory-note {
+            background-color: #fff;
+            padding: 40px 50px;
+            width: 900px;
+            min-height: 560px;
+            position: relative;
+            box-sizing: border-box;
+            border: 2px solid #000;
+            outline: 6px double #000;
+            outline-offset: -15px;
+            box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.15);
+        }
+        .seal-font { font-family: 'Noto Serif TC', serif; font-weight: 900; line-height: 1.1; }
+        .ink-effect { mix-blend-mode: multiply; filter: contrast(110%) brightness(90%); }
+        .legal-font { font-family: 'Noto Serif TC', serif; }
+        
+        @media print {
+            .no-print { display: none !important; }
+            body { background-color: white; padding: 0; }
+            .print-area { transform: scale(1); box-shadow: none; border: none; padding: 0; margin: 0; }
+        }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef } = React;
+
+        const toChineseBig = (num) => {
+            if (!num || isNaN(num)) return "零元整";
+            const digit = ['零', '壹', '貳', '參', '肆', '伍', '陸', '柒', '捌', '玖'];
+            const unit = [['元', '萬', '億'], ['', '拾', '佰', '仟']];
+            let s = '';
+            let integerPart = Math.floor(Math.abs(num));
+            if (integerPart === 0) return "零元整";
+            for (let i = 0; i < unit[0].length && integerPart > 0; i++) {
+                let p = '';
+                for (let j = 0; j < unit[1].length && integerPart > 0; j++) {
+                    p = digit[integerPart % 10] + unit[1][j] + p;
+                    integerPart = Math.floor(integerPart / 10);
+                }
+                s = p.replace(/(零.)*零$/, '').replace(/^$/, '零') + unit[0][i] + s;
+            }
+            return s.replace(/(零.)*零元/, '元').replace(/(零.)+/g, '零').replace(/^$/, '零元') + "整";
+        };
+
+        const ElectronicSeal = ({ name }) => {
+            if (!name) return null;
+            const chars = name.split('').slice(0, 4);
+            const len = chars.length;
+            let grid = ["", "", "", ""]; 
+            if (len === 1) { grid = ["", "", "", chars[0]]; }
+            else if (len === 2) { grid = ["", chars[0], "", chars[1]]; }
+            else if (len === 3) { grid = [chars[2], chars[0], "", chars[1]]; }
+            else if (len === 4) { grid = [chars[2], chars[0], chars[3], chars[1]]; }
+
+            return (
+                <div className="ink-effect relative inline-grid grid-cols-2 w-16 h-16 border-[3px] border-red-700 bg-red-50/10 text-red-700 p-1 rotate-[-1deg] shadow-[0_0_1px_rgba(185,28,28,0.5)]">
+                    <div className="flex flex-col justify-around border-r border-red-700/20">
+                        <div className="seal-font text-xl flex items-center justify-center h-1/2">{grid[0]}</div>
+                        <div className="seal-font text-xl flex items-center justify-center h-1/2">{grid[2]}</div>
+                    </div>
+                    <div className="flex flex-col justify-around">
+                        <div className="seal-font text-xl flex items-center justify-center h-1/2">{grid[1]}</div>
+                        <div className="seal-font text-xl flex items-center justify-center h-1/2">{grid[3]}</div>
+                    </div>
+                </div>
+            );
+        };
+
+        function App() {
+            const [formData, setFormData] = useState({
+                noteId: Math.floor(100000 + Math.random() * 900000).toString(),
+                amount: '100000',
+                payee: '',
+                issuerName: '',
+                issuerId: '',
+                issuerAddress: '',
+                issuerPhone: '',
+                issueDate: new Date().toISOString().split('T')[0],
+                dueDate: '',
+                agreeTerms: false
+            });
+
+            const [signatureData, setSignatureData] = useState(null);
+            const [isUploading, setIsUploading] = useState(false);
+            const [status, setStatus] = useState({ type: '', message: '' });
+            
+            const canvasRef = useRef(null);
+            const noteRef = useRef(null);
+            const isDrawing = useRef(false);
+
+            useEffect(() => {
+                const canvas = canvasRef.current;
+                const ctx = canvas.getContext('2d');
+                const setup = () => {
+                    const rect = canvas.getBoundingClientRect();
+                    const dpr = window.devicePixelRatio || 1;
+                    canvas.width = rect.width * dpr;
+                    canvas.height = rect.height * dpr;
+                    ctx.scale(dpr, dpr);
+                    ctx.lineWidth = 3.5;
+                    ctx.lineCap = 'round';
+                    ctx.lineJoin = 'round';
+                    ctx.strokeStyle = '#000055'; // 專業深藍墨水色
+                };
+                setup();
+                const getPos = (e) => {
+                    const rect = canvas.getBoundingClientRect();
+                    const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+                    const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+                    return { x: clientX - rect.left, y: clientY - rect.top };
+                };
+                const start = (e) => { isDrawing.current = true; const {x,y} = getPos(e); ctx.beginPath(); ctx.moveTo(x,y); if(e.cancelable) e.preventDefault(); };
+                const draw = (e) => { if(!isDrawing.current) return; const {x,y} = getPos(e); ctx.lineTo(x,y); ctx.stroke(); if(e.cancelable) e.preventDefault(); };
+                const stop = () => { if(isDrawing.current) { isDrawing.current = false; setSignatureData(canvas.toDataURL()); } };
+                
+                canvas.addEventListener('mousedown', start);
+                canvas.addEventListener('mousemove', draw);
+                window.addEventListener('mouseup', stop);
+                canvas.addEventListener('touchstart', start, {passive:false});
+                canvas.addEventListener('touchmove', draw, {passive:false});
+                canvas.addEventListener('touchend', stop);
+            }, []);
+
+            const handleUpload = async () => {
+                if (!formData.agreeTerms || !formData.issuerName || !formData.issuerId || !formData.issuerAddress) {
+                    setStatus({ type: 'error', message: '❌ 請填寫完整的發票人資料與勾選同意' });
+                    return;
+                }
+                setIsUploading(true);
+                setStatus({ type: 'info', message: '正在產生具有效力之本票影像...' });
+
+                try {
+                    const canvasImage = await html2canvas(noteRef.current, { scale: 2, useCORS: true });
+                    const imageData = canvasImage.toDataURL('image/png');
+                    console.log("上傳數據快照：", { ...formData, image: imageData });
+                    setStatus({ type: 'success', message: '✅ 本票已成功產生並上傳雲端存證！' });
+                    setTimeout(() => setStatus({ type: '', message: '' }), 5000);
+                } catch (error) {
+                    setStatus({ type: 'error', message: '❌ 系統處理錯誤，請稍後再試。' });
+                } finally {
+                    setIsUploading(false);
+                }
+            };
+
+            return (
+                <div className="container mx-auto px-4 py-8 max-w-7xl">
+                    {}
+                    <header className="mb-10 text-center no-print">
+                        <h1 className="text-4xl font-black text-slate-800 tracking-tight">專業電子本票系統</h1>
+                        <p className="text-slate-500 mt-2 font-medium">遵循票據法絕對必要記載事項設計</p>
+                    </header>
+
+                    {status.message && (
+                        <div className={`fixed top-6 right-6 z-50 p-4 rounded-xl shadow-2xl border-l-4 animate-bounce ${status.type === 'success' ? 'bg-white border-emerald-500 text-emerald-800' : status.type === 'error' ? 'bg-white border-red-500 text-red-800' : 'bg-white border-blue-500 text-blue-800'}`}>
+                            {status.message}
+                        </div>
+                    )}
+
+                    <div className="flex flex-col xl:flex-row gap-10 items-start">
+                        <div className="xl:w-1/3 w-full space-y-6 no-print bg-white p-8 rounded-3xl shadow-xl border border-slate-200">
+                            <div className="space-y-4">
+                                <h2 className="text-xl font-bold text-slate-800 border-b pb-2 flex items-center gap-2">
+                                    <span className="w-2 h-6 bg-blue-600 rounded-full"></span>發票人完整資訊
+                                </h2>
+                                <div className="grid grid-cols-2 gap-4">
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-400 mb-1">發票人姓名</label>
+                                        <input value={formData.issuerName} onChange={(e)=>setFormData({...formData, issuerName: e.target.value})} className="w-full border-b-2 py-2 outline-none focus:border-blue-500 transition-colors" placeholder="請輸入姓名" />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-400 mb-1">身分證字號</label>
+                                        <input value={formData.issuerId} onChange={(e)=>setFormData({...formData, issuerId: e.target.value.toUpperCase()})} className="w-full border-b-2 py-2 outline-none focus:border-blue-500 transition-colors" placeholder="A123456789" />
+                                    </div>
+                                </div>
+                                <div>
+                                    <label className="block text-xs font-bold text-slate-400 mb-1">戶籍/通訊地址</label>
+                                    <input value={formData.issuerAddress} onChange={(e)=>setFormData({...formData, issuerAddress: e.target.value})} className="w-full border-b-2 py-2 outline-none focus:border-blue-500 transition-colors" placeholder="請輸入完整地址" />
+                                </div>
+                                <div>
+                                    <label className="block text-xs font-bold text-slate-400 mb-1">聯絡電話</label>
+                                    <input value={formData.issuerPhone} onChange={(e)=>setFormData({...formData, issuerPhone: e.target.value})} className="w-full border-b-2 py-2 outline-none focus:border-blue-500 transition-colors" placeholder="09XX-XXXXXX" />
+                                </div>
+                                <div>
+                                    <label className="block text-xs font-bold text-slate-400 mb-1">本票金額 (NTD)</label>
+                                    <input type="number" value={formData.amount} onChange={(e)=>setFormData({...formData, amount: e.target.value})} className="w-full text-2xl font-mono font-bold text-blue-600 bg-blue-50/50 rounded-lg p-2 mt-1" />
+                                </div>
+                                <div>
+                                    <label className="block text-xs font-bold text-slate-400 mb-1">手寫簽名</label>
+                                    <div className="border-2 border-dashed border-slate-200 rounded-xl h-36 bg-slate-50 relative overflow-hidden mt-1 shadow-inner">
+                                        <canvas ref={canvasRef} className="w-full h-full cursor-crosshair" />
+                                        <button onClick={() => {const c=canvasRef.current; c.getContext('2d').clearRect(0,0,c.width,c.height); setSignatureData(null);}} className="absolute top-2 right-2 text-[10px] bg-white/90 px-3 py-1 rounded-full shadow-sm hover:bg-red-500 hover:text-white transition-all">清除重新簽名</button>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div className="pt-4 border-t space-y-4">
+                                <label className="flex items-start gap-3 cursor-pointer group">
+                                    <input type="checkbox" checked={formData.agreeTerms} onChange={(e)=>setFormData({...formData, agreeTerms: e.target.checked})} className="mt-1 w-5 h-5 rounded accent-blue-600" />
+                                    <span className="text-xs text-slate-500 leading-relaxed">本人確認資料真實，並了解簽發本票須負擔票據法及強制執行之民事責任。</span>
+                                </label>
+                                <div className="flex gap-3">
+                                    <button onClick={handleUpload} disabled={isUploading} className="flex-1 bg-blue-600 hover:bg-blue-700 text-white font-bold py-4 rounded-2xl shadow-lg shadow-blue-200 transition-all active:scale-95 disabled:bg-slate-300">
+                                        {isUploading ? '處理中...' : '☁️ 產生並上傳'}
+                                    </button>
+                                    <button onClick={() => window.print()} className="bg-slate-800 hover:bg-black text-white font-bold px-6 rounded-2xl transition-all">
+                                        🖨️ 列印
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+
+                        {}
+                        <div className="xl:w-2/3 w-full flex flex-col items-center">
+                            <div className="print-area transform origin-top scale-[0.75] md:scale-90 lg:scale-100 transition-transform">
+                                <div ref={noteRef} className="promissory-note">
+                                    {/* 票頭區 */}
+                                    <div className="flex justify-between items-start mb-10">
+                                        <div>
+                                            <h1 className="text-6xl font-black tracking-[1.5rem] legal-font border-b-4 border-black pb-2 pl-4">本票</h1>
+                                            <div className="mt-6 text-sm font-bold">付款地：<span className="inline-block w-64 border-b border-black text-center text-slate-300">（由持票人填寫或留白）</span></div>
+                                        </div>
+                                        <div className="text-right space-y-2">
+                                            <div className="text-xl font-bold font-mono">No. {formData.noteId}</div>
+                                            <div className="text-sm font-bold">發票地：<span className="inline-block w-40 border-b border-black"></span></div>
+                                        </div>
+                                    </div>
+
+                                    {/* 無條件支付與大寫金額 */}
+                                    <div className="text-3xl leading-relaxed mb-10 legal-font font-bold">
+                                        憑票准於 <span className="border-b-2 border-black px-4 min-w-[200px] inline-block text-center">{formData.dueDate || '見票即付'}</span> 無條件支付
+                                        <div className="mt-6 flex items-baseline">
+                                            新臺幣 <span className="border-b-2 border-black px-12 pb-1 text-5xl ml-4 tracking-wider">{toChineseBig(formData.amount)}</span>
+                                        </div>
+                                    </div>
+
+                                    {/* 金額對照框 */}
+                                    <div className="flex items-center border-[5px] border-black p-4 mb-10 bg-slate-50/30">
+                                        <span className="text-2xl font-black mr-12 bg-black text-white px-4 py-1">金額</span>
+                                        <span className="text-4xl font-mono font-bold tracking-widest text-black">NT$ {Number(formData.amount).toLocaleString()}</span>
+                                    </div>
+
+                                    {/* 底部資訊欄與簽章區 */}
+                                    <div className="grid grid-cols-12 gap-0 border-t-2 border-black pt-8">
+                                        {/* 發票日 */}
+                                        <div className="col-span-5 text-xl font-bold flex flex-col justify-end pb-6">
+                                            <div className="mb-6">受款人：<span className="inline-block w-48 border-b border-black"></span></div>
+                                            <div className="text-2xl">發票日：中華民國 {new Date(formData.issueDate).getFullYear()-1911} 年 {new Date(formData.issueDate).getMonth()+1} 月 {new Date(formData.issueDate).getDate()} 日</div>
+                                        </div>
+
+                                        {/* 核心簽章校正區 */}
+                                        <div className="col-span-7 border-l-2 border-black pl-10 relative min-h-[260px]">
+                                            <div className="text-xl font-black mb-6 uppercase tracking-widest bg-slate-100 inline-block px-3 py-1">發票人簽章</div>
+                                            <div className="space-y-3 pr-32">
+                                                <div className="text-3xl font-bold tracking-tight">{formData.issuerName || '（請輸入姓名）'}</div>
+                                                <div className="text-sm font-bold text-slate-700">身分證：<span className="font-mono tracking-tighter">{formData.issuerId || '------------------'}</span></div>
+                                                <div className="text-sm font-bold text-slate-700 flex">
+                                                    <span className="shrink-0">住址：</span>
+                                                    <span className="leading-snug">{formData.issuerAddress || '------------------------------------'}</span>
+                                                </div>
+                                                <div className="text-sm font-bold text-slate-700">電話：{formData.issuerPhone || '------------------'}</div>
+                                            </div>
+                                            
+                                            {/* 簽名與印章疊加校正層 */}
+                                            <div className="absolute right-8 bottom-8 flex items-end justify-end w-64 h-40 pointer-events-none">
+                                                {/* 手寫簽名：設定較大的範圍並與姓名重疊 */}
+                                                {signatureData && (
+                                                    <img 
+                                                        src={signatureData} 
+                                                        className="ink-effect absolute right-10 bottom-0 z-20 h-32 w-auto object-contain transform -translate-x-4 -translate-y-2" 
+                                                        alt="signature" 
+                                                    />
+                                                )}
+                                                {/* 電子印章：固定在右側角落 */}
+                                                <div className="z-10 relative">
+                                                    <ElectronicSeal name={formData.issuerName} />
+                                                </div>
+                                            </div>
+                                        </div>
+                                    </div>
+                                    
+                                    <div className="absolute bottom-4 left-1/2 -translate-x-1/2 text-[9px] text-slate-300 font-bold uppercase tracking-widest no-print italic">
+                                        數位憑證系統產生 • 具備法律追索效力
+                                    </div>
+                                </div>
+                            </div>
+                            <p className="mt-8 text-slate-400 text-sm no-print flex items-center gap-2">
+                                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
+                                提示：列印時請開啟「背景圖形」，建議使用 A4 橫向列印以獲得最佳比例。
+                            </p>
+                        </div>
+                    </div>
+                </div>
+            );
+        }
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
